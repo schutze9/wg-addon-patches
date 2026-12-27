@@ -1,6 +1,7 @@
 package app.morphe.patches.music.misc.wireguard
 
 import app.morphe.patcher.patch.ApkFileType
+import app.morphe.patcher.patch.AppTarget
 import app.morphe.patcher.patch.Compatibility
 
 internal object Constants {
@@ -15,6 +16,15 @@ internal object Constants {
             // Android 7+
             "a2a1ad7ba7f41dfca4514e2afeb90691719af6d0fdbed4b09bbf0ed897701ceb"
         ),
-        targets = emptyList()
+        targets = listOf(
+            AppTarget(
+                version = "9.35.54",
+                minSdk = 26,
+            ),
+            AppTarget(
+                version = "9.15.51",
+                minSdk = 26,
+            )
+        )
     )
 }
