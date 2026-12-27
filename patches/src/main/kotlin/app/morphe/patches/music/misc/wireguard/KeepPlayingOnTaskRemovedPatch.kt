@@ -20,7 +20,7 @@ val keepPlayingOnTaskRemovedPatch = patch(
         "similar to Samsung Music (sets stopWithTask=false and intercepts Service.onTaskRemoved).",
     default = true
 ) {
-    compatibleWith("com.google.android.apps.youtube.music")
+    compatibleWith(Constants.COMPATIBILITY_YOUTUBE_MUSIC)
 
     extendWith("extensions/wireguard.mpe")
 
