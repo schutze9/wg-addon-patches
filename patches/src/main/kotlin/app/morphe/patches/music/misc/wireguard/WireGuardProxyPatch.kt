@@ -23,7 +23,7 @@ val wireGuardProxyPatch = patch(
         "Supports standard WireGuard .conf files (including Surfshark hostname endpoints) without using Android VpnService.",
     default = true
 ) {
-    compatibleWith(Constants.COMPATIBILITY_YOUTUBE_MUSIC)
+    compatibleWith("com.google.android.apps.youtube.music")
 
     extendWith("extensions/wireguard.mpe")
 
