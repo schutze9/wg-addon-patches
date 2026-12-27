@@ -1,4 +1,4 @@
-package app.ytmwg.patches.music.wireguard
+package app.morphe.patches.music.misc.wireguard
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.patch.PatchException
