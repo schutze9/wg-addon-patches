@@ -46,11 +46,15 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x gradlew
-          ./gradlew :patches:build --no-daemon
+          ./gradlew :patches:buildAndroid --no-daemon || ./gradlew :patches:build --no-daemon
+          rm -f patches/build/libs/*-sources.mpp patches/build/libs/*-javadoc.mpp
 
       - name: Upload .mpp bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: wireguard-standalone-addon-mpp
-          path: patches/build/libs/*.mpp
+          path: |
+            patches/build/libs/*.mpp
+            !patches/build/libs/*-sources.mpp
+            !patches/build/libs/*-javadoc.mpp
           if-no-files-found: error
