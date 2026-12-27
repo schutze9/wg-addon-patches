@@ -1,4 +1,4 @@
-package app.ytmwg.patches.music.wireguard
+package app.morphe.patches.music.misc.wireguard
 
 import app.morphe.patcher.patch.ApkFileType
 import app.morphe.patcher.patch.AppTarget
