@@ -13,7 +13,6 @@ import java.io.InputStream
 import java.util.logging.Logger
 
 private const val SETTINGS_ACTIVITY_CLASS = "app.ytmwg.extension.ui.WireGuardSettingsActivity"
-private const val SETTINGS_ACTION = "app.ytmwg.action.OPEN_WIREGUARD_SETTINGS"
 private const val NATIVE_LIB_NAME = "libwgproxy.so"
 private val SUPPORTED_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
@@ -31,53 +30,28 @@ val wireGuardProxyPatch = patch(
     execute {
         val logger = Logger.getLogger("WireGuardProxyPatch")
 
-        // Clear cached matches in case this bundle patches multiple APKs in the same process.
-        listOf(
-            YouTubeMusicApplicationInitFingerprint,
-            MusicActivityOnCreateFingerprint,
-            BuildExperimentalFingerprint,
-            SetProxyOptionsFingerprint,
-            CreateHttpProxyFingerprint,
-            FromProxyListWithIntFingerprint,
-            FromProxyListLegacyFingerprint,
-            ExtensionUseProxyListIntFingerprint,
-            CronetEngineBuilderEnableQuicFingerprint,
-            ExperimentalCronetEngineBuilderEnableQuicFingerprint
-        ).forEach { it.clearMatch() }
-
         // 1. Verify required Cronet ProxyOptions APIs exist and detect overload signature.
-        SetProxyOptionsFingerprint.method
-        CreateHttpProxyFingerprint.method
+        WgSetProxyOptionsFingerprint.method
+        WgCreateHttpProxyFingerprint.method
 
         val usesProxyListInt = when {
-            FromProxyListWithIntFingerprint.methodOrNull != null -> true
-            FromProxyListLegacyFingerprint.methodOrNull != null -> false
+            WgFromProxyListWithIntFingerprint.methodOrNull != null -> true
+            WgFromProxyListLegacyFingerprint.methodOrNull != null -> false
             else -> throw PatchException("Target YouTube Music APK does not expose Cronet ProxyOptions.fromProxyList.")
         }
         logger.info("Cronet ProxyOptions.fromProxyList uses int fail-behavior overload: $usesProxyListInt")
-        ExtensionUseProxyListIntFingerprint.method.returnEarly(usesProxyListInt)
+        WgExtensionUseProxyListIntFingerprint.method.returnEarly(usesProxyListInt)
 
-        // 2. Hook Application.onCreate and MusicActivity.onCreate to capture Context & pre-warm tunnel.
-        // Use invoke-static/range + Object parameter so ART verification and >=16 register methods always pass.
-        YouTubeMusicApplicationInitFingerprint.method.addInstruction(
-            0,
-            "invoke-static/range { p0 .. p0 }, $EXTENSION_HOOK_CLASS->initialize(Ljava/lang/Object;)V"
-        )
-        MusicActivityOnCreateFingerprint.method.addInstruction(
-            0,
-            "invoke-static/range { p0 .. p0 }, $EXTENSION_HOOK_CLASS->initialize(Ljava/lang/Object;)V"
-        )
-
-        // 3. Hook CronetEngine$Builder.buildExperimental() to apply our local WireGuard HTTP proxy.
-        BuildExperimentalFingerprint.method.addInstruction(
+        // 2. Hook CronetEngine$Builder.buildExperimental() to apply our local WireGuard HTTP proxy.
+        WgBuildExperimentalFingerprint.method.addInstruction(
             0,
             "invoke-static/range { p0 .. p0 }, $EXTENSION_HOOK_CLASS->applyProxyOptions($CRONET_BUILDER_CLASS)V"
         )
 
-        // 4. Hook Cronet enableQuic(Z) so QUIC is cleanly disabled while WireGuard proxy is active.
+        // 3. Hook Cronet enableQuic(Z) so QUIC is cleanly disabled while WireGuard proxy is active.
         listOf(
-            CronetEngineBuilderEnableQuicFingerprint,
-            ExperimentalCronetEngineBuilderEnableQuicFingerprint
+            WgCronetEnableQuicFingerprint,
+            WgExperimentalCronetEnableQuicFingerprint
         ).forEach { fp ->
             fp.methodOrNull?.addInstructions(
                 0,
@@ -88,7 +62,7 @@ val wireGuardProxyPatch = patch(
             )
         }
 
-        // 5. Inject libwgproxy.so for every supported ABI already present in the target APK.
+        // 4. Inject libwgproxy.so for every supported ABI already present in the target APK.
         val apkAbis = listApkEntries("lib/")
             .mapNotNull { entry ->
                 val parts = entry.split('/')
@@ -121,7 +95,7 @@ val wireGuardProxyPatch = patch(
             logger.info("Injected $NATIVE_LIB_NAME for ABI $abi (${outFile.length()} bytes)")
         }
 
-        // 6. Add English & Korean string resources before referencing them in XML.
+        // 5. Add English & Korean string resources before referencing them in XML.
         addStringResource("res/values/strings.xml", "ytmwg_settings_title", "WireGuard VPN")
         addStringResource(
             "res/values/strings.xml",
@@ -135,12 +109,11 @@ val wireGuardProxyPatch = patch(
             "내장 WireGuard 프록시 설정 (시스템 VPN 미사용)"
         )
 
-        // 7. Patch AndroidManifest.xml: enable extractNativeLibs and register WireGuardSettingsActivity.
+        // 6. Patch AndroidManifest.xml: enable extractNativeLibs and register WireGuardSettingsActivity.
         resourceXml("AndroidManifest.xml").use { manifest ->
             val application = manifest.elements("application").firstOrNull()
                 ?: throw PatchException("AndroidManifest.xml missing <application> element.")
 
-            // Required so Android extracts libwgproxy.so into nativeLibraryDir with +x permissions.
             application.setAttribute("android:extractNativeLibs", "true")
 
             val alreadyRegistered = application.children("activity").any {
@@ -161,7 +134,6 @@ val wireGuardProxyPatch = patch(
         val targetPackage = resourceXml("AndroidManifest.xml").use { manifest ->
             manifest.root.attribute("package") ?: "com.google.android.apps.youtube.music"
         }
-        // 8. Inject an explicit-Intent "WireGuard VPN" entry into YouTube Music's top-level Settings screen.
         resourceXmlOrNull("res/xml/settings_headers.xml")?.use { xml ->
             val screen = xml.elements("PreferenceScreen").firstOrNull() ?: return@use
             val alreadyPresent = screen.children.any {
