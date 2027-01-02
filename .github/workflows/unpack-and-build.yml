@@ -22,39 +22,1411 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.5'
-          cache-dependency-path: native-wgproxy/go.sum
-
-      - name: Build native-wgproxy (arm64-v8a)
-        shell: bash
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME || env.ANDROID_NDK_ROOT }}
+      - name: Unpack ZIP and build polished Auto-Sync UI + Kotlin/R8 fixes
         run: |
           set -euo pipefail
-          mkdir -p patches/src/main/resources/wgproxy
-          cd native-wgproxy
-          chmod +x build-android.sh
-          ./build-android.sh ../patches/src/main/resources/wgproxy
+          test -f wireguard-standalone-addon.zip
+          TMPUNZIP="$(mktemp -d)"
+          unzip -o wireguard-standalone-addon.zip -d "$TMPUNZIP"
 
-      - name: Build patch bundle (.mpp)
+          # 1) 템플릿 샘플 패치 제거 후 WireGuard 패치 복사
+          find patches/src/main/kotlin -type f -name '*.kt' -delete 2>/dev/null || true
+          mkdir -p patches/src/main/kotlin
+          cp -r "$TMPUNZIP/patches/src/main/kotlin/." patches/src/main/kotlin/
+
+          # 2) 템플릿 확장 모듈 자동 탐지 및 Java 파일 복사
+          EXT_DIR="$(find extensions -maxdepth 2 -name 'build.gradle.kts' ! -path '*/stub/*' -printf '%h\n' | sort | head -n 1)"
+          if [ -z "$EXT_DIR" ]; then
+            EXT_DIR="extensions/extension"
+          fi
+          EXT_NAME="$(basename "$EXT_DIR")"
+          find "$EXT_DIR/src/main/java" -type f -name '*.java' -delete 2>/dev/null || true
+          mkdir -p "$EXT_DIR/src/main/java"
+          cp -r "$TMPUNZIP/extensions/extension/src/main/java/." "$EXT_DIR/src/main/java/"
+
+          # 3) R8 보호 규칙 추가
+          cat <<'EOF' >> "$EXT_DIR/proguard-rules.pro"
+
+          -keep class app.morphe.extension.shared.wireguard.NativeTunnel { *; }
+          -keep class app.morphe.extension.shared.wireguard.NativeTunnel$InvalidProfileException { public <init>(java.lang.String); }
+          -keep class app.morphe.extension.shared.wireguard.WireGuardInitProvider { *; }
+          -keep class app.morphe.extension.shared.wireguard.WireGuardAddonActivity { *; }
+          -keep class app.morphe.extension.shared.wireguard.WireGuardProfileStore { *; }
+          EOF
+
+          WG_JAVA_DIR="$EXT_DIR/src/main/java/app/morphe/extension/shared/wireguard"
+
+          # 4) AES-256-GCM 프로필 저장소 (붙여넣기/파일 불러오기 검증 + 기존 프로필 자동 호환)
+          cat <<'EOF' > "$WG_JAVA_DIR/WireGuardProfileStore.java"
+          // SPDX-License-Identifier: GPL-3.0-only
+          package app.morphe.extension.shared.wireguard;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.security.keystore.KeyGenParameterSpec;
+          import android.security.keystore.KeyProperties;
+          import android.util.Base64;
+
+          import java.nio.charset.StandardCharsets;
+          import java.security.KeyStore;
+          import java.util.Locale;
+
+          import javax.crypto.Cipher;
+          import javax.crypto.KeyGenerator;
+          import javax.crypto.SecretKey;
+          import javax.crypto.spec.GCMParameterSpec;
+
+          final class WireGuardProfileStore {
+              private static final String PREFS = "wg_addon_prefs";
+              private static final String KEY_ENC = "profile_v2_enc";
+              private static final String KEY_CLEARED = "profile_v2_cleared";
+              private static final String KEY_ALIAS = "wg_addon_profile_aes_v2";
+              private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
+              private static final String TRANSFORMATION = "AES/GCM/NoPadding";
+              private static final int IV_LEN = 12;
+              private static final int TAG_BITS = 128;
+
+              private WireGuardProfileStore() {}
+
+              static String normalizeAndValidate(String raw) {
+                  if (raw == null) {
+                      throw new IllegalArgumentException("설정 내용이 비어 있습니다.");
+                  }
+                  String text = raw.replace("\r\n", "\n").replace("\r", "\n").trim();
+                  if (text.isEmpty()) {
+                      throw new IllegalArgumentException("설정 내용이 비어 있습니다.");
+                  }
+                  String lower = text.toLowerCase(Locale.US);
+                  if (!lower.contains("[interface]") || !lower.contains("[peer]")) {
+                      throw new IllegalArgumentException("[Interface]와 [Peer] 섹션이 모두 포함된 WireGuard .conf 형식이어야 합니다.");
+                  }
+                  if (!lower.contains("privatekey") || !lower.contains("publickey") || !lower.contains("endpoint")) {
+                      throw new IllegalArgumentException("PrivateKey, PublicKey, Endpoint 항목이 모두 필요합니다.");
+                  }
+                  return text + "\n";
+              }
+
+              static void save(Context context, String rawConfig) throws Exception {
+                  String normalized = normalizeAndValidate(rawConfig);
+                  SecretKey key = getOrCreateKey();
+                  Cipher cipher = Cipher.getInstance(TRANSFORMATION);
+                  cipher.init(Cipher.ENCRYPT_MODE, key);
+                  byte[] iv = cipher.getIV();
+                  byte[] ciphertext = cipher.doFinal(normalized.getBytes(StandardCharsets.UTF_8));
+                  byte[] combined = new byte[iv.length + ciphertext.length];
+                  System.arraycopy(iv, 0, combined, 0, iv.length);
+                  System.arraycopy(ciphertext, 0, combined, iv.length, ciphertext.length);
+                  String encoded = Base64.encodeToString(combined, Base64.NO_WRAP);
+                  prefs(context).edit()
+                          .putString(KEY_ENC, encoded)
+                          .putBoolean(KEY_CLEARED, false)
+                          .commit();
+              }
+
+              static String load(Context context) throws Exception {
+                  SharedPreferences p = prefs(context);
+                  String encoded = p.getString(KEY_ENC, null);
+                  if (encoded != null && !encoded.isEmpty()) {
+                      byte[] combined = Base64.decode(encoded, Base64.NO_WRAP);
+                      if (combined.length <= IV_LEN) {
+                          throw new IllegalStateException("암호화된 프로필 데이터가 손상되었습니다.");
+                      }
+                      byte[] iv = new byte[IV_LEN];
+                      byte[] ciphertext = new byte[combined.length - IV_LEN];
+                      System.arraycopy(combined, 0, iv, 0, IV_LEN);
+                      System.arraycopy(combined, IV_LEN, ciphertext, 0, ciphertext.length);
+                      Cipher cipher = Cipher.getInstance(TRANSFORMATION);
+                      cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(TAG_BITS, iv));
+                      byte[] plain = cipher.doFinal(ciphertext);
+                      return new String(plain, StandardCharsets.UTF_8);
+                  }
+                  if (!p.getBoolean(KEY_CLEARED, false)) {
+                      return WireGuardConfigStore.load(context);
+                  }
+                  throw new IllegalStateException("저장된 WireGuard 프로필이 없습니다.");
+              }
+
+              static boolean hasProfile(Context context) {
+                  SharedPreferences p = prefs(context);
+                  String encoded = p.getString(KEY_ENC, null);
+                  if (encoded != null && !encoded.isEmpty()) {
+                      return true;
+                  }
+                  if (p.getBoolean(KEY_CLEARED, false)) {
+                      return false;
+                  }
+                  try {
+                      String legacy = WireGuardConfigStore.load(context);
+                      return legacy != null && !legacy.trim().isEmpty();
+                  } catch (Exception ignored) {
+                      return false;
+                  }
+              }
+
+              static void delete(Context context) {
+                  prefs(context).edit()
+                          .remove(KEY_ENC)
+                          .putBoolean(KEY_CLEARED, true)
+                          .commit();
+              }
+
+              private static SharedPreferences prefs(Context context) {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              private static SecretKey getOrCreateKey() throws Exception {
+                  KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
+                  ks.load(null);
+                  if (ks.containsAlias(KEY_ALIAS)) {
+                      KeyStore.Entry entry = ks.getEntry(KEY_ALIAS, null);
+                      if (entry instanceof KeyStore.SecretKeyEntry) {
+                          return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+                      }
+                  }
+                  KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE);
+                  KeyGenParameterSpec spec = new KeyGenParameterSpec.Builder(
+                          KEY_ALIAS,
+                          KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                          .setKeySize(256)
+                          .build();
+                  kg.init(spec);
+                  return kg.generateKey();
+              }
+          }
+          EOF
+
+          # 5) 공식 Morphe Network proxy 자동 동기화 런타임
+          cat <<'EOF' > "$WG_JAVA_DIR/WireGuardAddonRuntime.java"
+          // SPDX-License-Identifier: GPL-3.0-only
+          package app.morphe.extension.shared.wireguard;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ShortcutInfo;
+          import android.content.pm.ShortcutManager;
+          import android.graphics.drawable.Icon;
+          import android.os.Build;
+          import android.util.Base64;
+          import android.util.Log;
+
+          import java.io.IOException;
+          import java.net.InetAddress;
+          import java.net.InetSocketAddress;
+          import java.net.ServerSocket;
+          import java.net.Socket;
+          import java.nio.charset.StandardCharsets;
+          import java.security.SecureRandom;
+          import java.util.Arrays;
+          import java.util.Collections;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+
+          public final class WireGuardAddonRuntime {
+              public enum State { DISABLED, READY, BLOCKED }
+
+              private static final String TAG = "WGAddon";
+              private static final String PREFS = "wg_addon_prefs";
+              private static final String KEY_ENABLED = "enabled";
+              private static final String KEY_PORT = "port";
+              private static final String KEY_PASSWORD = "password";
+              private static final String KEY_DIRECT_FALLBACK = "allow_direct_fallback";
+              private static final String SHORTCUT_ID = "wg_addon_settings";
+
+              private static final String[] MORPHE_PREF_NAMES = {
+                  "morphe_prefs",
+                  "morphe",
+                  "revanced_prefs",
+                  "revanced"
+              };
+
+              public static final String LOOPBACK_HOST = "127.0.0.1";
+              public static final String USERNAME = "wireguard";
+              public static final int DEFAULT_PORT = 18080;
+
+              private static final byte[] FAILURE_RESPONSE =
+                      ("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                              .getBytes(StandardCharsets.US_ASCII);
+
+              private static volatile boolean initialized;
+              private static volatile State state = State.DISABLED;
+              private static volatile int activePort = DEFAULT_PORT;
+              private static volatile boolean restartRequired;
+              private static volatile String lastError = "";
+              private static ServerSocket failureListener;
+
+              private WireGuardAddonRuntime() {}
+
+              static synchronized void initialize(Context context) {
+                  if (initialized) return;
+                  initialized = true;
+                  Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+                  registerShortcut(app);
+
+                  if (!isSavedEnabled(app)) {
+                      state = State.DISABLED;
+                      return;
+                  }
+
+                  final int port = getSavedPort(app);
+                  final String password = getOrCreatePassword(app);
+                  syncMorpheProxySettings(app, true, port, password);
+
+                  final CountDownLatch latch = new CountDownLatch(1);
+                  Thread boot = new Thread(() -> {
+                      try {
+                          String config = WireGuardProfileStore.load(app);
+                          int bound = NativeTunnel.start(config, USERNAME, password, port);
+                          if (bound < 1 || bound > 65535) {
+                              NativeTunnel.stop();
+                              throw new IllegalStateException("잘못된 로컬 프록시 포트입니다.");
+                          }
+                          activePort = bound;
+                          lastError = "";
+                          state = State.READY;
+                      } catch (Exception | LinkageError ex) {
+                          String msg = ex.getMessage();
+                          lastError = (msg != null && !msg.trim().isEmpty()) ? msg.trim() : ex.getClass().getSimpleName();
+                          Log.e(TAG, "WireGuard startup failed; blocking port " + port + ": " + lastError);
+                          state = State.BLOCKED;
+                          activePort = port;
+                          startFailureListener(port);
+                      } finally {
+                          latch.countDown();
+                      }
+                  }, "wg-addon-boot");
+                  boot.setDaemon(true);
+                  boot.start();
+                  try {
+                      latch.await(4, TimeUnit.SECONDS);
+                  } catch (InterruptedException ex) {
+                      Thread.currentThread().interrupt();
+                  }
+              }
+
+              static void syncMorpheProxySettings(Context context, boolean enable, int port, String password) {
+                  boolean allowFallback = isAllowDirectFallback(context);
+                  for (String name : MORPHE_PREF_NAMES) {
+                      SharedPreferences mp = context.getSharedPreferences(name, Context.MODE_PRIVATE);
+                      SharedPreferences.Editor editor = mp.edit();
+                      editor.putBoolean("morphe_proxy_enabled", enable);
+                      if (enable) {
+                          editor.putString("morphe_proxy_host", LOOPBACK_HOST);
+                          editor.putInt("morphe_proxy_port", port);
+                          editor.putBoolean("morphe_proxy_https", false);
+                          editor.putBoolean("morphe_proxy_auth_enabled", true);
+                          editor.putString("morphe_proxy_auth_username", USERNAME);
+                          editor.putString("morphe_proxy_auth_password", password);
+                          editor.putBoolean("morphe_proxy_allow_direct_fallback", allowFallback);
+                      }
+                      editor.commit();
+                  }
+              }
+
+              private static void startFailureListener(int port) {
+                  ServerSocket listener = null;
+                  try {
+                      listener = new ServerSocket();
+                      listener.setReuseAddress(true);
+                      listener.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), port), 16);
+                      final ServerSocket server = listener;
+                      failureListener = server;
+                      Thread blocker = new Thread(() -> {
+                          while (!server.isClosed()) {
+                              try (Socket client = server.accept()) {
+                                  client.getOutputStream().write(FAILURE_RESPONSE);
+                              } catch (IOException ignored) {
+                                  if (server.isClosed()) break;
+                              }
+                          }
+                      }, "wg-addon-blocked");
+                      blocker.setDaemon(true);
+                      blocker.start();
+                  } catch (IOException ex) {
+                      if (listener != null) {
+                          try { listener.close(); } catch (IOException ignored) {}
+                      }
+                  }
+              }
+
+              private static void registerShortcut(Context context) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return;
+                  try {
+                      ShortcutManager manager = context.getSystemService(ShortcutManager.class);
+                      if (manager == null) return;
+                      Intent intent = new Intent(context, WireGuardAddonActivity.class);
+                      intent.setAction(Intent.ACTION_VIEW);
+                      ShortcutInfo shortcut = new ShortcutInfo.Builder(context, SHORTCUT_ID)
+                              .setShortLabel("WireGuard 설정")
+                              .setLongLabel("WireGuard 프록시 설정")
+                              .setIcon(Icon.createWithResource(context, android.R.drawable.ic_lock_lock))
+                              .setIntent(intent)
+                              .build();
+                      manager.addDynamicShortcuts(Collections.singletonList(shortcut));
+                  } catch (Exception ex) {
+                      Log.w(TAG, "Dynamic shortcut registration skipped");
+                  }
+              }
+
+              private static SharedPreferences prefs(Context context) {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              static boolean isSavedEnabled(Context context) {
+                  return prefs(context).getBoolean(KEY_ENABLED, false);
+              }
+
+              static void setSavedEnabled(Context context, boolean enabled) {
+                  prefs(context).edit().putBoolean(KEY_ENABLED, enabled).commit();
+                  syncMorpheProxySettings(context, enabled, getSavedPort(context), getOrCreatePassword(context));
+                  restartRequired = true;
+              }
+
+              static boolean isAllowDirectFallback(Context context) {
+                  return prefs(context).getBoolean(KEY_DIRECT_FALLBACK, false);
+              }
+
+              static void setAllowDirectFallback(Context context, boolean allow) {
+                  prefs(context).edit().putBoolean(KEY_DIRECT_FALLBACK, allow).commit();
+                  if (isSavedEnabled(context)) {
+                      syncMorpheProxySettings(context, true, getSavedPort(context), getOrCreatePassword(context));
+                  }
+                  restartRequired = true;
+              }
+
+              static int getSavedPort(Context context) {
+                  int port = prefs(context).getInt(KEY_PORT, DEFAULT_PORT);
+                  return (port >= 1024 && port <= 65535) ? port : DEFAULT_PORT;
+              }
+
+              static void setSavedPort(Context context, int port) {
+                  prefs(context).edit().putInt(KEY_PORT, port).commit();
+                  if (isSavedEnabled(context)) {
+                      syncMorpheProxySettings(context, true, port, getOrCreatePassword(context));
+                  }
+                  restartRequired = true;
+              }
+
+              static synchronized String getOrCreatePassword(Context context) {
+                  SharedPreferences p = prefs(context);
+                  String existing = p.getString(KEY_PASSWORD, null);
+                  if (existing != null && existing.length() >= 16) return existing;
+                  return regeneratePassword(context);
+              }
+
+              static synchronized String regeneratePassword(Context context) {
+                  byte[] bytes = new byte[24];
+                  new SecureRandom().nextBytes(bytes);
+                  String password = Base64.encodeToString(bytes, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+                  Arrays.fill(bytes, (byte) 0);
+                  prefs(context).edit().putString(KEY_PASSWORD, password).commit();
+                  if (isSavedEnabled(context)) {
+                      syncMorpheProxySettings(context, true, getSavedPort(context), password);
+                  }
+                  restartRequired = true;
+                  return password;
+              }
+
+              static State state() { return state; }
+              static int activePort() { return activePort; }
+              static String lastError() { return lastError; }
+              static boolean isRestartRequired() { return restartRequired; }
+              static void markRestartRequired() { restartRequired = true; }
+          }
+          EOF
+
+          # 6) 개편된 다크 카드 UI (붙여넣기, 자동 연동 명시, 해외 IP 연결 테스트, 고급 설정 접기)
+          cat <<'EOF' > "$WG_JAVA_DIR/WireGuardAddonActivity.java"
+          // SPDX-License-Identifier: GPL-3.0-only
+          package app.morphe.extension.shared.wireguard;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Process;
+          import android.text.InputType;
+          import android.util.Base64;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import org.json.JSONObject;
+
+          import java.io.BufferedReader;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.InetSocketAddress;
+          import java.net.Socket;
+          import java.nio.charset.StandardCharsets;
+
+          import javax.net.ssl.SSLSocket;
+          import javax.net.ssl.SSLSocketFactory;
+
+          public final class WireGuardAddonActivity extends Activity {
+              private static final int REQ_PICK_CONF = 1001;
+              private static final int MAX_CONF_BYTES = 64 * 1024;
+
+              private static final int COLOR_BG = 0xFF0F0F10;
+              private static final int COLOR_CARD = 0xFF1A1A1D;
+              private static final int COLOR_INPUT = 0xFF111114;
+              private static final int COLOR_BTN = 0xFF2B2B30;
+              private static final int COLOR_ACCENT = 0xFFE11D48;
+              private static final int COLOR_TEXT = 0xFFF4F4F5;
+              private static final int COLOR_SUB = 0xFFA1A1AA;
+              private static final int COLOR_GREEN = 0xFF16A34A;
+              private static final int COLOR_RED = 0xFFDC2626;
+
+              private TextView statusBadge;
+              private TextView profileStatusText;
+              private TextView syncInfoText;
+              private TextView testResultText;
+              private Switch enableSwitch;
+              private Switch fallbackSwitch;
+              private EditText confEditText;
+              private LinearLayout advancedContainer;
+              private TextView advancedToggleText;
+              private Button testButton;
+              private boolean updatingUi;
+              private boolean advancedExpanded;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                      getWindow().setStatusBarColor(COLOR_BG);
+                      getWindow().setNavigationBarColor(COLOR_BG);
+                  }
+                  setContentView(buildContentView());
+                  refreshUi();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refreshUi();
+              }
+
+              private View buildContentView() {
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(COLOR_BG);
+                  scroll.setFitsSystemWindows(true);
+                  scroll.setFillViewport(true);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  int pad = dp(16);
+                  root.setPadding(pad, dp(18), pad, dp(24));
+                  scroll.addView(root, new ScrollView.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  // 1) 상단 헤더 + 실행 상태 배지
+                  LinearLayout headerRow = new LinearLayout(this);
+                  headerRow.setOrientation(LinearLayout.HORIZONTAL);
+                  headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                  TextView title = new TextView(this);
+                  title.setText("WireGuard 독립 프록시");
+                  title.setTextColor(COLOR_TEXT);
+                  title.setTextSize(21);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  headerRow.addView(title, titleLp);
+
+                  statusBadge = new TextView(this);
+                  statusBadge.setTextColor(Color.WHITE);
+                  statusBadge.setTextSize(12);
+                  statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
+                  statusBadge.setPadding(dp(11), dp(5), dp(11), dp(5));
+                  headerRow.addView(statusBadge);
+                  root.addView(headerRow);
+
+                  TextView subtitle = new TextView(this);
+                  subtitle.setText("시스템 VPN(VpnService) 없이 앱 내부 통신만 WireGuard로 터널링합니다. "
+                          + "유니콘 프로, AdGuard, RethinkDNS 등 로컬 VPN·필터 앱과 함께 사용할 때는 "
+                          + "해당 앱에서 YouTube Music을 필터링 제외로 설정하세요.");
+                  subtitle.setTextColor(COLOR_SUB);
+                  subtitle.setTextSize(13);
+                  subtitle.setLineSpacing(dp(3), 1.0f);
+                  LinearLayout.LayoutParams subLp = matchWrap();
+                  subLp.topMargin = dp(8);
+                  subLp.bottomMargin = dp(14);
+                  root.addView(subtitle, subLp);
+
+                  // 2) 프록시 사용 스위치 카드
+                  LinearLayout toggleCard = createCard();
+                  LinearLayout switchRow = new LinearLayout(this);
+                  switchRow.setOrientation(LinearLayout.HORIZONTAL);
+                  switchRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                  LinearLayout switchLabels = new LinearLayout(this);
+                  switchLabels.setOrientation(LinearLayout.VERTICAL);
+
+                  TextView switchTitle = new TextView(this);
+                  switchTitle.setText("WireGuard 프록시 사용");
+                  switchTitle.setTextColor(COLOR_TEXT);
+                  switchTitle.setTextSize(16);
+                  switchTitle.setTypeface(Typeface.DEFAULT_BOLD);
+                  switchLabels.addView(switchTitle);
+
+                  TextView switchDesc = new TextView(this);
+                  switchDesc.setText("켜면 공식 Morphe의 Network proxy 설정이 자동으로 동기화됩니다. (수동 입력 불필요 · 재시작 시 적용)");
+                  switchDesc.setTextColor(COLOR_SUB);
+                  switchDesc.setTextSize(12);
+                  switchDesc.setPadding(0, dp(3), dp(10), 0);
+                  switchLabels.addView(switchDesc);
+
+                  switchRow.addView(switchLabels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  enableSwitch = new Switch(this);
+                  enableSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                      if (updatingUi) return;
+                      if (isChecked && !WireGuardProfileStore.hasProfile(this) && !trySaveEditorSilently()) {
+                          updatingUi = true;
+                          enableSwitch.setChecked(false);
+                          updatingUi = false;
+                          toast("먼저 아래에서 WireGuard .conf 파일을 불러오거나 붙여넣어 저장해 주세요.");
+                          return;
+                      }
+                      WireGuardAddonRuntime.setSavedEnabled(this, isChecked);
+                      refreshUi();
+                      toast(isChecked
+                              ? "WireGuard 활성화 및 Morphe 프록시 자동 동기화 완료 (앱 재시작 필요)"
+                              : "WireGuard 비활성화 및 Morphe 프록시 해제 완료 (앱 재시작 필요)");
+                  });
+                  switchRow.addView(enableSwitch);
+                  toggleCard.addView(switchRow);
+
+                  syncInfoText = new TextView(this);
+                  syncInfoText.setTextColor(COLOR_SUB);
+                  syncInfoText.setTextSize(12);
+                  syncInfoText.setPadding(0, dp(10), 0, 0);
+                  toggleCard.addView(syncInfoText);
+                  root.addView(toggleCard, cardLp());
+
+                  // 3) WireGuard 설정 (.conf) 카드 (불러오기 + 붙여넣기 + 지우기 + 저장)
+                  LinearLayout confCard = createCard();
+
+                  TextView confTitle = new TextView(this);
+                  confTitle.setText("WireGuard 설정 (.conf)");
+                  confTitle.setTextColor(COLOR_TEXT);
+                  confTitle.setTextSize(16);
+                  confTitle.setTypeface(Typeface.DEFAULT_BOLD);
+                  confCard.addView(confTitle);
+
+                  TextView confDesc = new TextView(this);
+                  confDesc.setText("ProtonVPN, Surfshark 등에서 발급받은 .conf 파일을 불러오거나 아래 칸에 직접 붙여넣으세요.");
+                  confDesc.setTextColor(COLOR_SUB);
+                  confDesc.setTextSize(12);
+                  confDesc.setPadding(0, dp(4), 0, dp(10));
+                  confCard.addView(confDesc);
+
+                  LinearLayout btnRow = new LinearLayout(this);
+                  btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+                  Button importBtn = createSmallButton(".conf 불러오기", v -> launchConfPicker());
+                  Button pasteBtn = createSmallButton("붙여넣기", v -> pasteConfFromClipboard());
+                  Button clearBtn = createSmallButton("지우기", v -> confirmClearProfile());
+
+                  LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+                  b1.rightMargin = dp(6);
+                  LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+                  b2.rightMargin = dp(6);
+                  LinearLayout.LayoutParams b3 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+
+                  btnRow.addView(importBtn, b1);
+                  btnRow.addView(pasteBtn, b2);
+                  btnRow.addView(clearBtn, b3);
+                  confCard.addView(btnRow);
+
+                  confEditText = new EditText(this);
+                  confEditText.setHint("[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n[Peer]\nPublicKey = ...\nAllowedIPs = 0.0.0.0/0\nEndpoint = 185.x.x.x:51820");
+                  confEditText.setHintTextColor(0xFF52525B);
+                  confEditText.setTextColor(COLOR_TEXT);
+                  confEditText.setTextSize(12);
+                  confEditText.setTypeface(Typeface.MONOSPACE);
+                  confEditText.setGravity(Gravity.TOP | Gravity.START);
+                  confEditText.setMinLines(6);
+                  confEditText.setMaxLines(10);
+                  confEditText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  confEditText.setPadding(dp(12), dp(10), dp(12), dp(10));
+                  confEditText.setBackground(roundRect(COLOR_INPUT, dp(10), 0xFF2E2E34, dp(1)));
+                  LinearLayout.LayoutParams editLp = matchWrap();
+                  editLp.topMargin = dp(10);
+                  confCard.addView(confEditText, editLp);
+
+                  profileStatusText = new TextView(this);
+                  profileStatusText.setTextSize(12);
+                  profileStatusText.setPadding(0, dp(8), 0, dp(8));
+                  confCard.addView(profileStatusText);
+
+                  Button saveConfBtn = createActionButton("붙여넣은 설정 암호화 저장", COLOR_BTN, v -> saveFromEditorWithFeedback());
+                  confCard.addView(saveConfBtn, matchHeight(dp(42)));
+
+                  root.addView(confCard, cardLp());
+
+                  // 4) 연결 보안 옵션 카드 (Direct fallback)
+                  LinearLayout optCard = createCard();
+                  LinearLayout fallbackRow = new LinearLayout(this);
+                  fallbackRow.setOrientation(LinearLayout.HORIZONTAL);
+                  fallbackRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                  LinearLayout fbLabels = new LinearLayout(this);
+                  fbLabels.setOrientation(LinearLayout.VERTICAL);
+
+                  TextView fbTitle = new TextView(this);
+                  fbTitle.setText("연결 실패 시 직접 연결 허용");
+                  fbTitle.setTextColor(COLOR_TEXT);
+                  fbTitle.setTextSize(15);
+                  fbTitle.setTypeface(Typeface.DEFAULT_BOLD);
+                  fbLabels.addView(fbTitle);
+
+                  TextView fbDesc = new TextView(this);
+                  fbDesc.setText("끄면(권장) WireGuard 오류 시 한국 IP 노출을 막기 위해 통신을 차단합니다.");
+                  fbDesc.setTextColor(COLOR_SUB);
+                  fbDesc.setTextSize(12);
+                  fbDesc.setPadding(0, dp(3), dp(10), 0);
+                  fbLabels.addView(fbDesc);
+
+                  fallbackRow.addView(fbLabels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  fallbackSwitch = new Switch(this);
+                  fallbackSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                      if (updatingUi) return;
+                      WireGuardAddonRuntime.setAllowDirectFallback(this, isChecked);
+                      refreshUi();
+                      toast(isChecked ? "직접 연결 허용됨 (재시작 시 적용)" : "직접 연결 차단(권장) 설정됨 (재시작 시 적용)");
+                  });
+                  fallbackRow.addView(fallbackSwitch);
+                  optCard.addView(fallbackRow);
+                  root.addView(optCard, cardLp());
+
+                  // 5) 고급 설정 (접이식: 포트 변경 / 비밀번호 재생성 / 비상 복사 / 라이선스)
+                  LinearLayout advCard = createCard();
+                  advancedToggleText = new TextView(this);
+                  advancedToggleText.setTextColor(COLOR_TEXT);
+                  advancedToggleText.setTextSize(14);
+                  advancedToggleText.setTypeface(Typeface.DEFAULT_BOLD);
+                  advancedToggleText.setPadding(0, dp(2), 0, dp(2));
+                  advancedToggleText.setOnClickListener(v -> {
+                      advancedExpanded = !advancedExpanded;
+                      updateAdvancedVisibility();
+                  });
+                  advCard.addView(advancedToggleText);
+
+                  advancedContainer = new LinearLayout(this);
+                  advancedContainer.setOrientation(LinearLayout.VERTICAL);
+                  LinearLayout.LayoutParams advLp = matchWrap();
+                  advLp.topMargin = dp(10);
+
+                  TextView advNote = new TextView(this);
+                  advNote.setText("포트를 변경하거나 비밀번호를 재생성해도 공식 Morphe Network proxy 설정에 자동으로 반영됩니다. (복사 버튼은 구버전 수동 입력 비상용)");
+                  advNote.setTextColor(COLOR_SUB);
+                  advNote.setTextSize(12);
+                  advNote.setPadding(0, 0, 0, dp(10));
+                  advancedContainer.addView(advNote);
+
+                  addSpacedButton(advancedContainer, "로컬 포트 변경", v -> showPortDialog());
+                  addSpacedButton(advancedContainer, "프록시 비밀번호 재생성", v -> {
+                      WireGuardAddonRuntime.regeneratePassword(this);
+                      refreshUi();
+                      toast("새 비밀번호 생성 및 Morphe 자동 동기화 완료 (앱 재시작 필요)");
+                  });
+                  addSpacedButton(advancedContainer, "프록시 비밀번호 복사 (비상 수동 입력용)", v -> copyPasswordToClipboard());
+                  addSpacedButton(advancedContainer, "오픈소스 라이선스 보기", v -> showLicensesDialog());
+
+                  advCard.addView(advancedContainer, advLp);
+                  root.addView(advCard, cardLp());
+                  updateAdvancedVisibility();
+
+                  // 6) 하단 테스트 결과 및 핵심 CTA 버튼 2개
+                  testResultText = new TextView(this);
+                  testResultText.setTextColor(COLOR_SUB);
+                  testResultText.setTextSize(12);
+                  testResultText.setPadding(dp(4), dp(2), dp(4), dp(8));
+                  testResultText.setVisibility(View.GONE);
+                  root.addView(testResultText);
+
+                  testButton = createActionButton("연결 테스트 (해외 IP 확인)", COLOR_BTN, v -> runConnectionTest());
+                  LinearLayout.LayoutParams testLp = matchHeight(dp(46));
+                  testLp.topMargin = dp(4);
+                  root.addView(testButton, testLp);
+
+                  Button restartBtn = createActionButton("저장 후 앱 다시 시작", COLOR_ACCENT, v -> saveAndRestartApp());
+                  LinearLayout.LayoutParams restartLp = matchHeight(dp(48));
+                  restartLp.topMargin = dp(10);
+                  root.addView(restartBtn, restartLp);
+
+                  return scroll;
+              }
+
+              private void refreshUi() {
+                  updatingUi = true;
+                  try {
+                      WireGuardAddonRuntime.State st = WireGuardAddonRuntime.state();
+                      int activePort = WireGuardAddonRuntime.activePort();
+                      int savedPort = WireGuardAddonRuntime.getSavedPort(this);
+                      boolean savedEnabled = WireGuardAddonRuntime.isSavedEnabled(this);
+                      boolean hasProfile = WireGuardProfileStore.hasProfile(this);
+                      boolean directFallback = WireGuardAddonRuntime.isAllowDirectFallback(this);
+
+                      if (st == WireGuardAddonRuntime.State.READY) {
+                          statusBadge.setText("실행 중 :" + activePort);
+                          statusBadge.setBackground(roundRect(COLOR_GREEN, dp(14), 0, 0));
+                      } else if (st == WireGuardAddonRuntime.State.BLOCKED) {
+                          statusBadge.setText("차단됨 :" + activePort);
+                          statusBadge.setBackground(roundRect(COLOR_RED, dp(14), 0, 0));
+                      } else {
+                          statusBadge.setText("꺼짐");
+                          statusBadge.setBackground(roundRect(0xFF3F3F46, dp(14), 0, 0));
+                      }
+
+                      enableSwitch.setChecked(savedEnabled);
+                      fallbackSwitch.setChecked(directFallback);
+
+                      if (hasProfile) {
+                          profileStatusText.setText("저장된 프로필: 있음 (AndroidKeyStore AES-256-GCM 암호화 보관 중 · 변경 시에만 위 칸에 입력)");
+                          profileStatusText.setTextColor(0xFF4ADE80);
+                      } else {
+                          profileStatusText.setText("⚠ 저장된 WireGuard 프로필(.conf)이 없습니다.");
+                          profileStatusText.setTextColor(0xFFFBBF24);
+                      }
+
+                      StringBuilder sync = new StringBuilder();
+                      if (savedEnabled) {
+                          sync.append("자동 동기화 대상: 127.0.0.1:").append(savedPort)
+                              .append(" · 인증 자동 적용 · 직접 연결 ")
+                              .append(directFallback ? "허용" : "차단(권장)");
+                      } else {
+                          sync.append("현재 비활성화됨 (Morphe Network proxy 자동 해제)");
+                      }
+                      if (WireGuardAddonRuntime.isRestartRequired()) {
+                          sync.append("\n변경 사항을 적용하려면 아래 [저장 후 앱 다시 시작]을 누르세요.");
+                      }
+                      String err = WireGuardAddonRuntime.lastError();
+                      if (st == WireGuardAddonRuntime.State.BLOCKED && err != null && !err.isEmpty()) {
+                          sync.append("\n마지막 오류: ").append(err);
+                      }
+                      syncInfoText.setText(sync.toString());
+                  } finally {
+                      updatingUi = false;
+                  }
+              }
+
+              private void updateAdvancedVisibility() {
+                  advancedContainer.setVisibility(advancedExpanded ? View.VISIBLE : View.GONE);
+                  advancedToggleText.setText(advancedExpanded
+                          ? "고급 설정 (포트 변경 · 비밀번호 · 라이선스) ▲"
+                          : "고급 설정 (포트 변경 · 비밀번호 · 라이선스) ▼");
+              }
+
+              private void launchConfPicker() {
+                  Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  intent.setType("*/*");
+                  try {
+                      startActivityForResult(intent, REQ_PICK_CONF);
+                  } catch (Exception ex) {
+                      toast("파일 선택기를 열 수 없습니다. 붙여넣기 기능을 이용해 주세요.");
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode != REQ_PICK_CONF || resultCode != RESULT_OK || data == null) return;
+                  Uri uri = data.getData();
+                  if (uri == null) return;
+                  try (InputStream in = getContentResolver().openInputStream(uri)) {
+                      if (in == null) throw new IllegalStateException("파일을 읽을 수 없습니다.");
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[4096];
+                      int total = 0;
+                      int n;
+                      while ((n = in.read(buf)) != -1) {
+                          total += n;
+                          if (total > MAX_CONF_BYTES) {
+                              throw new IllegalArgumentException("파일 크기가 너무 큽니다. 올바른 .conf 파일인지 확인하세요.");
+                          }
+                          out.write(buf, 0, n);
+                      }
+                      String content = new String(out.toByteArray(), StandardCharsets.UTF_8);
+                      WireGuardProfileStore.save(this, content);
+                      confEditText.setText("");
+                      WireGuardAddonRuntime.markRestartRequired();
+                      if (!WireGuardAddonRuntime.isSavedEnabled(this)) {
+                          WireGuardAddonRuntime.setSavedEnabled(this, true);
+                      }
+                      refreshUi();
+                      toast(".conf 불러오기 및 암호화 저장 완료 (앱 재시작 시 적용)");
+                  } catch (Exception ex) {
+                      toast("불러오기 실패: " + ex.getMessage());
+                  }
+              }
+
+              private void pasteConfFromClipboard() {
+                  ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                  if (cm == null || !cm.hasPrimaryClip()) {
+                      toast("클립보드가 비어 있습니다.");
+                      return;
+                  }
+                  ClipData clip = cm.getPrimaryClip();
+                  if (clip == null || clip.getItemCount() == 0) {
+                      toast("클립보드에 텍스트가 없습니다.");
+                      return;
+                  }
+                  CharSequence cs = clip.getItemAt(0).coerceToText(this);
+                  if (cs == null || cs.toString().trim().isEmpty()) {
+                      toast("클립보드에 텍스트가 없습니다.");
+                      return;
+                  }
+                  confEditText.setText(cs.toString());
+                  toast("붙여넣기 완료. [붙여넣은 설정 암호화 저장] 또는 [저장 후 앱 다시 시작]을 누르세요.");
+              }
+
+              private boolean trySaveEditorSilently() {
+                  String text = confEditText.getText() != null ? confEditText.getText().toString().trim() : "";
+                  if (text.isEmpty()) return false;
+                  try {
+                      WireGuardProfileStore.save(this, text);
+                      confEditText.setText("");
+                      WireGuardAddonRuntime.markRestartRequired();
+                      return true;
+                  } catch (Exception ex) {
+                      toast("설정 형식 오류: " + ex.getMessage());
+                      return false;
+                  }
+              }
+
+              private void saveFromEditorWithFeedback() {
+                  String text = confEditText.getText() != null ? confEditText.getText().toString().trim() : "";
+                  if (text.isEmpty()) {
+                      toast(WireGuardProfileStore.hasProfile(this)
+                              ? "이미 암호화된 프로필이 저장되어 있습니다."
+                              : "위 입력 칸에 .conf 내용을 붙여넣은 뒤 눌러주세요.");
+                      return;
+                  }
+                  try {
+                      WireGuardProfileStore.save(this, text);
+                      confEditText.setText("");
+                      WireGuardAddonRuntime.markRestartRequired();
+                      if (!WireGuardAddonRuntime.isSavedEnabled(this)) {
+                          WireGuardAddonRuntime.setSavedEnabled(this, true);
+                      }
+                      refreshUi();
+                      toast("프로필 암호화 저장 완료 (재시작 시 적용)");
+                  } catch (Exception ex) {
+                      toast("저장 실패: " + ex.getMessage());
+                  }
+              }
+
+              private void confirmClearProfile() {
+                  String typed = confEditText.getText() != null ? confEditText.getText().toString() : "";
+                  if (!typed.trim().isEmpty()) {
+                      confEditText.setText("");
+                  }
+                  if (!WireGuardProfileStore.hasProfile(this)) {
+                      toast("입력 칸을 비웠습니다.");
+                      return;
+                  }
+                  new AlertDialog.Builder(this)
+                          .setTitle("저장된 프로필 삭제")
+                          .setMessage("암호화 저장된 WireGuard 프로필을 삭제하고 프록시를 끌까요?")
+                          .setPositiveButton("삭제", (d, w) -> {
+                              WireGuardProfileStore.delete(this);
+                              WireGuardAddonRuntime.setSavedEnabled(this, false);
+                              refreshUi();
+                              toast("프로필 삭제 및 프록시 비활성화 완료");
+                          })
+                          .setNegativeButton("취소", null)
+                          .show();
+              }
+
+              private void showPortDialog() {
+                  EditText input = new EditText(this);
+                  input.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  input.setText(String.valueOf(WireGuardAddonRuntime.getSavedPort(this)));
+                  new AlertDialog.Builder(this)
+                          .setTitle("로컬 프록시 포트 변경 (1024~65535)")
+                          .setMessage("변경 시 공식 Morphe Network proxy 포트도 자동으로 함께 갱신됩니다.")
+                          .setView(input)
+                          .setPositiveButton("변경", (d, w) -> {
+                              try {
+                                  int p = Integer.parseInt(input.getText().toString().trim());
+                                  if (p < 1024 || p > 65535) throw new IllegalArgumentException();
+                                  WireGuardAddonRuntime.setSavedPort(this, p);
+                                  refreshUi();
+                                  toast("포트 " + p + " 저장 및 Morphe 자동 동기화 완료 (앱 재시작 필요)");
+                              } catch (Exception ex) {
+                                  toast("1024~65535 사이의 숫자를 입력하세요.");
+                              }
+                          })
+                          .setNegativeButton("취소", null)
+                          .show();
+              }
+
+              private void copyPasswordToClipboard() {
+                  String pw = WireGuardAddonRuntime.getOrCreatePassword(this);
+                  ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                  if (cm != null) {
+                      cm.setPrimaryClip(ClipData.newPlainText("wg_proxy_password", pw));
+                      toast("프록시 비밀번호를 복사했습니다.");
+                  }
+              }
+
+              private void showLicensesDialog() {
+                  StringBuilder sb = new StringBuilder();
+                  try (BufferedReader idx = new BufferedReader(
+                          new InputStreamReader(getAssets().open("wireguard/licenses/INDEX"), StandardCharsets.UTF_8))) {
+                      String line;
+                      while ((line = idx.readLine()) != null) {
+                          String rel = line.trim();
+                          if (rel.isEmpty()) continue;
+                          sb.append("=== ").append(rel).append(" ===\n");
+                          try (BufferedReader f = new BufferedReader(
+                                  new InputStreamReader(getAssets().open("wireguard/licenses/" + rel), StandardCharsets.UTF_8))) {
+                              String fl;
+                              while ((fl = f.readLine()) != null) {
+                                  sb.append(fl).append('\n');
+                              }
+                          }
+                          sb.append('\n');
+                      }
+                  } catch (Exception ex) {
+                      sb.append("라이선스 문서를 불러오지 못했습니다.");
+                  }
+                  TextView tv = new TextView(this);
+                  tv.setText(sb.toString());
+                  tv.setTextSize(11);
+                  tv.setTypeface(Typeface.MONOSPACE);
+                  tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+                  ScrollView sv = new ScrollView(this);
+                  sv.addView(tv);
+                  new AlertDialog.Builder(this)
+                          .setTitle("오픈소스 라이선스")
+                          .setView(sv)
+                          .setPositiveButton("닫기", null)
+                          .show();
+              }
+
+              private void runConnectionTest() {
+                  String typed = confEditText.getText() != null ? confEditText.getText().toString().trim() : "";
+                  if (!typed.isEmpty()) {
+                      if (!trySaveEditorSilently()) return;
+                      if (!WireGuardAddonRuntime.isSavedEnabled(this)) {
+                          WireGuardAddonRuntime.setSavedEnabled(this, true);
+                      }
+                      refreshUi();
+                  }
+
+                  if (WireGuardAddonRuntime.state() != WireGuardAddonRuntime.State.READY || WireGuardAddonRuntime.isRestartRequired()) {
+                      testResultText.setVisibility(View.VISIBLE);
+                      testResultText.setTextColor(0xFFFBBF24);
+                      testResultText.setText("⚠ 변경된 설정이 아직 프로세스에 반영되지 않았습니다. 아래 [저장 후 앱 다시 시작]을 누른 뒤 다시 테스트해 주세요.");
+                      return;
+                  }
+
+                  final int port = WireGuardAddonRuntime.activePort();
+                  final String password = WireGuardAddonRuntime.getOrCreatePassword(this);
+                  testButton.setEnabled(false);
+                  testButton.setText("연결 테스트 중...");
+                  testResultText.setVisibility(View.VISIBLE);
+                  testResultText.setTextColor(COLOR_SUB);
+                  testResultText.setText("WireGuard 터널(127.0.0.1:" + port + ")을 통해 출구 IP를 조회하는 중...");
+
+                  new Thread(() -> {
+                      String result;
+                      boolean ok;
+                      try {
+                          result = queryExitIpThroughProxy(port, password);
+                          ok = true;
+                      } catch (Exception ex) {
+                          String m = ex.getMessage();
+                          result = "연결 테스트 실패: " + (m != null && !m.isEmpty() ? m : ex.getClass().getSimpleName())
+                                  + "\n(유니콘 프로·AdGuard 등에서 필터링 제외 여부와 .conf Endpoint를 확인하세요)";
+                          ok = false;
+                      }
+                      final String finalMsg = result;
+                      final boolean finalOk = ok;
+                      runOnUiThread(() -> {
+                          testButton.setEnabled(true);
+                          testButton.setText("연결 테스트 (해외 IP 확인)");
+                          testResultText.setVisibility(View.VISIBLE);
+                          testResultText.setTextColor(finalOk ? 0xFF4ADE80 : 0xFFF87171);
+                          testResultText.setText(finalMsg);
+                      });
+                  }, "wg-addon-ip-test").start();
+              }
+
+              private String queryExitIpThroughProxy(int port, String password) throws Exception {
+                  try {
+                      String body = httpsGetViaLocalProxy(port, password, "ipinfo.io", 443, "/json");
+                      JSONObject obj = extractJson(body);
+                      String ip = obj.optString("ip", "");
+                      String country = obj.optString("country", "");
+                      String city = obj.optString("city", "");
+                      if (!ip.isEmpty()) {
+                          String loc = country;
+                          if (!city.isEmpty()) loc = loc.isEmpty() ? city : (country + ", " + city);
+                          return "✅ 연결 성공 — 출구 IP: " + ip + (loc.isEmpty() ? "" : " (" + loc + ")");
+                      }
+                  } catch (Exception ignored) {
+                      // fallback to api.ipify.org
+                  }
+                  String body = httpsGetViaLocalProxy(port, password, "api.ipify.org", 443, "/?format=json");
+                  JSONObject obj = extractJson(body);
+                  String ip = obj.optString("ip", "");
+                  if (ip.isEmpty()) {
+                      throw new IllegalStateException("IP 응답을 해석할 수 없습니다.");
+                  }
+                  return "✅ 연결 성공 — 출구 IP: " + ip;
+              }
+
+              private JSONObject extractJson(String raw) throws Exception {
+                  int start = raw.indexOf('{');
+                  int end = raw.lastIndexOf('}');
+                  if (start < 0 || end <= start) {
+                      throw new IllegalStateException("유효한 JSON 응답이 아닙니다.");
+                  }
+                  return new JSONObject(raw.substring(start, end + 1));
+              }
+
+              private String httpsGetViaLocalProxy(int port, String password, String host, int targetPort, String path) throws Exception {
+                  String auth = Base64.encodeToString(
+                          (WireGuardAddonRuntime.USERNAME + ":" + password).getBytes(StandardCharsets.UTF_8),
+                          Base64.NO_WRAP);
+                  try (Socket raw = new Socket()) {
+                      raw.connect(new InetSocketAddress("127.0.0.1", port), 6000);
+                      raw.setSoTimeout(8000);
+                      OutputStream rawOut = raw.getOutputStream();
+                      String connectReq = "CONNECT " + host + ":" + targetPort + " HTTP/1.1\r\n"
+                              + "Host: " + host + ":" + targetPort + "\r\n"
+                              + "Proxy-Authorization: Basic " + auth + "\r\n"
+                              + "Connection: keep-alive\r\n\r\n";
+                      rawOut.write(connectReq.getBytes(StandardCharsets.US_ASCII));
+                      rawOut.flush();
+
+                      InputStream rawIn = raw.getInputStream();
+                      String statusLine = readAsciiLine(rawIn);
+                      if (statusLine == null || !statusLine.contains(" 200")) {
+                          throw new IllegalStateException("프록시 터널 응답 오류: " + statusLine);
+                      }
+                      String headerLine;
+                      while ((headerLine = readAsciiLine(rawIn)) != null && !headerLine.isEmpty()) {
+                          // skip proxy headers
+                      }
+
+                      SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                      try (SSLSocket ssl = (SSLSocket) factory.createSocket(raw, host, targetPort, true)) {
+                          ssl.setSoTimeout(8000);
+                          ssl.startHandshake();
+                          OutputStream sslOut = ssl.getOutputStream();
+                          String httpReq = "GET " + path + " HTTP/1.0\r\n"
+                                  + "Host: " + host + "\r\n"
+                                  + "User-Agent: WireGuardAddon/1.1\r\n"
+                                  + "Accept: application/json\r\n"
+                                  + "Connection: close\r\n\r\n";
+                          sslOut.write(httpReq.getBytes(StandardCharsets.US_ASCII));
+                          sslOut.flush();
+
+                          BufferedReader reader = new BufferedReader(
+                                  new InputStreamReader(ssl.getInputStream(), StandardCharsets.UTF_8));
+                          StringBuilder sb = new StringBuilder();
+                          String line;
+                          boolean inBody = false;
+                          while ((line = reader.readLine()) != null) {
+                              if (!inBody) {
+                                  if (line.isEmpty()) inBody = true;
+                              } else {
+                                  sb.append(line);
+                              }
+                          }
+                          return sb.toString();
+                      }
+                  }
+              }
+
+              private String readAsciiLine(InputStream in) throws Exception {
+                  ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                  int prev = -1;
+                  int cur;
+                  while ((cur = in.read()) != -1) {
+                      if (cur == '\n') {
+                          byte[] b = buf.toByteArray();
+                          int len = (b.length > 0 && prev == '\r') ? b.length - 1 : b.length;
+                          return new String(b, 0, len, StandardCharsets.US_ASCII);
+                      }
+                      buf.write(cur);
+                      prev = cur;
+                  }
+                  return buf.size() == 0 ? null : new String(buf.toByteArray(), StandardCharsets.US_ASCII);
+              }
+
+              private void saveAndRestartApp() {
+                  String typed = confEditText.getText() != null ? confEditText.getText().toString().trim() : "";
+                  if (!typed.isEmpty()) {
+                      if (!trySaveEditorSilently()) return;
+                      if (!WireGuardAddonRuntime.isSavedEnabled(this)) {
+                          WireGuardAddonRuntime.setSavedEnabled(this, true);
+                      }
+                  }
+                  WireGuardAddonRuntime.syncMorpheProxySettings(
+                          this,
+                          WireGuardAddonRuntime.isSavedEnabled(this),
+                          WireGuardAddonRuntime.getSavedPort(this),
+                          WireGuardAddonRuntime.getOrCreatePassword(this));
+
+                  Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                  if (launch != null) {
+                      launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                      startActivity(launch);
+                  }
+                  finishAffinity();
+                  Process.killProcess(Process.myPid());
+              }
+
+              private LinearLayout createCard() {
+                  LinearLayout card = new LinearLayout(this);
+                  card.setOrientation(LinearLayout.VERTICAL);
+                  card.setPadding(dp(14), dp(14), dp(14), dp(14));
+                  card.setBackground(roundRect(COLOR_CARD, dp(14), 0xFF27272A, dp(1)));
+                  return card;
+              }
+
+              private Button createSmallButton(String text, View.OnClickListener listener) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setTextColor(COLOR_TEXT);
+                  b.setTextSize(12);
+                  b.setTypeface(Typeface.DEFAULT_BOLD);
+                  b.setBackground(roundRect(COLOR_BTN, dp(10), 0, 0));
+                  b.setPadding(dp(6), 0, dp(6), 0);
+                  b.setOnClickListener(listener);
+                  return b;
+              }
+
+              private Button createActionButton(String text, int bgColor, View.OnClickListener listener) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setTextColor(Color.WHITE);
+                  b.setTextSize(14);
+                  b.setTypeface(Typeface.DEFAULT_BOLD);
+                  b.setBackground(roundRect(bgColor, dp(12), 0, 0));
+                  b.setOnClickListener(listener);
+                  return b;
+              }
+
+              private void addSpacedButton(LinearLayout parent, String text, View.OnClickListener listener) {
+                  Button b = createActionButton(text, COLOR_BTN, listener);
+                  LinearLayout.LayoutParams lp = matchHeight(dp(42));
+                  lp.bottomMargin = dp(8);
+                  parent.addView(b, lp);
+              }
+
+              private GradientDrawable roundRect(int fillColor, int radiusPx, int strokeColor, int strokePx) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(fillColor);
+                  d.setCornerRadius(radiusPx);
+                  if (strokePx > 0) d.setStroke(strokePx, strokeColor);
+                  return d;
+              }
+
+              private LinearLayout.LayoutParams cardLp() {
+                  LinearLayout.LayoutParams lp = matchWrap();
+                  lp.bottomMargin = dp(12);
+                  return lp;
+              }
+
+              private LinearLayout.LayoutParams matchWrap() {
+                  return new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+              }
+
+              private LinearLayout.LayoutParams matchHeight(int heightPx) {
+                  return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, heightPx);
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private void toast(String msg) {
+                  Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+              }
+          }
+          EOF
+
+          # 7) documentElement 제거 및 Compatibility 객체 문법으로 WireGuardAddonPatch.kt 교체
+          cat <<'EOF' > patches/src/main/kotlin/app/wgaddon/patches/wireguard/WireGuardAddonPatch.kt
+          // SPDX-License-Identifier: GPL-3.0-only
+          package app.wgaddon.patches.wireguard
+
+          import app.morphe.patcher.patch.Compatibility
+          import app.morphe.patcher.patch.PatchException
+          import app.morphe.patcher.patch.listApkEntries
+          import app.morphe.patcher.patch.patch
+          import app.morphe.patcher.patch.resourceFile
+          import app.morphe.patcher.patch.resourceXml
+
+          private fun bundledResource(path: String): ByteArray? =
+              WireGuardNativePayload::class.java.classLoader
+                  ?.getResourceAsStream(path)
+                  ?.use { it.readBytes() }
+
+          private fun installStandaloneWireGuard(providerAuthority: String) {
+              val payloads = try {
+                  WireGuardNativePayload.selectAbis(listApkEntries("lib/")).associateWith { abi ->
+                      val bytes = bundledResource("wireguard/$abi/libmorphewireguard.so")
+                          ?: throw PatchException("Missing native library: wireguard/$abi/libmorphewireguard.so")
+                      WireGuardNativePayload.validateElf(abi, bytes)
+                      bytes
+                  }
+              } catch (ex: IllegalArgumentException) {
+                  throw PatchException(ex.message ?: "Invalid WireGuard native payload")
+              }
+
+              val licenseRoot = "wireguard/licenses"
+              val licenseIndex = bundledResource("$licenseRoot/INDEX")
+                  ?.toString(Charsets.UTF_8)
+                  ?.lines()
+                  ?.filter { it.isNotBlank() }
+                  ?: emptyList()
+
+              val licenses = licenseIndex.associateWith { relative ->
+                  if (relative.startsWith('/') || relative.split('/').any { it == ".." }) {
+                      throw PatchException("Invalid WireGuard license index entry: $relative")
+                  }
+                  bundledResource("$licenseRoot/$relative")
+                      ?: throw PatchException("Missing WireGuard license notice: $relative")
+              }
+
+              payloads.forEach { (abi, bytes) ->
+                  resourceFile("lib/$abi/libmorphewireguard.so", copy = false).apply {
+                      parentFile.mkdirs()
+                      writeBytes(bytes)
+                  }
+              }
+
+              licenses.forEach { (relative, bytes) ->
+                  resourceFile("assets/$licenseRoot/$relative", copy = false).apply {
+                      parentFile.mkdirs()
+                      writeBytes(bytes)
+                  }
+              }
+
+              resourceXml("AndroidManifest.xml").use { manifest ->
+                  val application = manifest.elements("application").first()
+                  application.setAttribute("android:extractNativeLibs", "true")
+
+                  application.appendChild("provider") {
+                      setAttribute("android:name", "app.morphe.extension.shared.wireguard.WireGuardInitProvider")
+                      setAttribute("android:authorities", providerAuthority)
+                      setAttribute("android:exported", "false")
+                      setAttribute("android:initOrder", "2147483647")
+                  }
+
+                  application.appendChild("activity") {
+                      setAttribute("android:name", "app.morphe.extension.shared.wireguard.WireGuardAddonActivity")
+                      setAttribute("android:exported", "true")
+                      setAttribute("android:excludeFromRecents", "true")
+                      setAttribute("android:label", "WireGuard 프록시")
+                      setAttribute("android:theme", "@android:style/Theme.DeviceDefault.NoActionBar")
+                  }
+              }
+          }
+
+          @Suppress("unused")
+          val wireGuardMusicAddonPatch = patch(
+              name = "WireGuard local proxy (Standalone Add-on)",
+              description = "시스템 VPN 없이 앱 내부 WireGuard 로컬 HTTP 프록시를 실행하며, 공식 Morphe Network proxy 설정을 자동 연동합니다. 64비트 APK 전용.",
+              default = true,
+          ) {
+              extendWith("extensions/extension.mpe")
+              compatibleWith(
+                  Compatibility(
+                      name = "YouTube Music",
+                      packageName = "com.google.android.apps.youtube.music",
+                  )
+              )
+
+              execute {
+                  installStandaloneWireGuard("app.wgaddon.music.init")
+              }
+          }
+
+          @Suppress("unused")
+          val wireGuardYouTubeAddonPatch = patch(
+              name = "WireGuard local proxy (Standalone Add-on)",
+              description = "시스템 VPN 없이 앱 내부 WireGuard 로컬 HTTP 프록시를 실행하며, 공식 Morphe Network proxy 설정을 자동 연동합니다. 64비트 APK 전용.",
+              default = true,
+          ) {
+              extendWith("extensions/extension.mpe")
+              compatibleWith(
+                  Compatibility(
+                      name = "YouTube",
+                      packageName = "com.google.android.youtube",
+                  )
+              )
+
+              execute {
+                  installStandaloneWireGuard("app.wgaddon.youtube.init")
+              }
+          }
+          EOF
+
+          sed -i "s|extensions/extension.mpe|extensions/${EXT_NAME}.mpe|g" \
+            patches/src/main/kotlin/app/wgaddon/patches/wireguard/WireGuardAddonPatch.kt
+
+          rm -rf "$TMPUNZIP"
+
+      - name: Fetch verified WireGuard native payloads (.so) and licenses from seo-rii v2.2.0
+        run: |
+          set -euo pipefail
+          URL="https://github.com/seo-rii/morphe-wireguard-patches/releases/download/v2.2.0/morphe-wireguard-youtube-music-preview-2.2.0.mpp"
+          EXPECTED_SHA256="d10f3f8b2cc114a6d11e1e80d02b0fc435199839b7051b6a1768a481c3095bd3"
+          TMPDIR="$(mktemp -d)"
+          curl -fLsS "$URL" -o "$TMPDIR/upstream.mpp"
+          echo "$EXPECTED_SHA256  $TMPDIR/upstream.mpp" | sha256sum -c -
+          mkdir -p patches/src/main/resources
+          unzip -o "$TMPDIR/upstream.mpp" \
+            "wireguard/arm64-v8a/libmorphewireguard.so" \
+            "wireguard/x86_64/libmorphewireguard.so" \
+            "wireguard/licenses/*" \
+            -d patches/src/main/resources/
+          rm -rf "$TMPDIR"
+
+      - name: Build Android patch bundle (.mpp)
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
           chmod +x gradlew
-          ./gradlew :patches:buildAndroid --no-daemon || ./gradlew :patches:build --no-daemon
-          rm -f patches/build/libs/*-sources.mpp patches/build/libs/*-javadoc.mpp
+          ./gradlew :patches:buildAndroid --no-daemon
+          cp patches/build/libs/*.mpp patches/build/libs/patches.mpp
 
       - name: Upload .mpp bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: wireguard-standalone-addon-mpp
-          path: |
-            patches/build/libs/*.mpp
-            !patches/build/libs/*-sources.mpp
-            !patches/build/libs/*-javadoc.mpp
-          if-no-files-found: error
+          path: patches/build/libs/patches.mpp
